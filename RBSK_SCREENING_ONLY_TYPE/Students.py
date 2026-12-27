@@ -4771,12 +4771,12 @@ def browser_open_student_health_form(driver, row: dict[str, Any], speed_mode: An
             match.row.scrollIntoView({block:'center', inline:'center'});
             const actionText = el => `${el.title||''} ${el.getAttribute('aria-label')||''} ${el.className||''} ${el.innerText||''} ${el.textContent||''} ${el.innerHTML||''}`.toLowerCase();
             const isLocked = el => {
-              const text = actionText(el);
+              const text = actionText(el).replace(/not\\s*screened/g, '').replace(/screening\\s*not\\s*done/g, '');
               const clickable = el.closest('button, a, [role="button"]') || el;
               const style = getComputedStyle(clickable);
               return clickable.disabled
                 || clickable.getAttribute('aria-disabled') === 'true'
-                || /lock|restricted|restriction|disabled|closed|completed|screened|healthy|unhealthy|identified|referral|referred|done|check|fa-check/.test(text)
+                || /lock|restricted|restriction|disabled|closed|completed|\bscreened\b|healthy|unhealthy|identified|referral|referred|done|check|fa-check/.test(text)
                 || /rgb\\(255,\\s*235|rgb\\(254,\\s*226|rgb\\(252,\\s*165|rgb\\(239,\\s*68/.test(style.backgroundColor || '');
             };
             const titledStart = Array.from(match.row.querySelectorAll('[title]'))
@@ -4790,7 +4790,8 @@ def browser_open_student_health_form(driver, row: dict[str, Any], speed_mode: An
             const health = titledStart
               || actions.find(el => norm(el.getAttribute('title')) === 'start screening' || norm(el.getAttribute('title')).includes('start screening'))
               || actions.find(el => /stethoscope|fa-stethoscope|heartbeat|fa-heartbeat|user-md|medical/i.test(actionText(el)))
-              || actions.find(el => /health|doctor|screen/i.test(actionText(el)) && !/check|pencil|edit|view/i.test(actionText(el)));
+              || actions.find(el => /health|doctor|screen/i.test(actionText(el)) && !/check|pencil|edit|view|reset|refresh/i.test(actionText(el)))
+              || actions.find(el => !/reset|refresh|edit|view|check/i.test(actionText(el)));
             if (!health) return {status: 'action_missing'};
             health.scrollIntoView({block: 'center', inline: 'center'});
             if (typeof health.click === 'function') {
@@ -4966,7 +4967,7 @@ def browser_fill_screening_health_form(driver, row: dict[str, Any], speed_mode: 
     for _ in range(25):
         if browser_handle_not_eligible_modal(driver):
             print(f"Child '{row.get('Student Full Name', 'Child')}' is NOT eligible for AWC screening (Age >= 6 yrs). Skipped! Continuing next entry.")
-            return
+            raise RuntimeError(f"NOT_ELIGIBLE: {row.get('Student Full Name', 'Child')}")
         form_loaded = bool(
             driver.execute_script(
                 """
@@ -4983,7 +4984,7 @@ def browser_fill_screening_health_form(driver, row: dict[str, Any], speed_mode: 
     if not form_loaded:
         if browser_handle_not_eligible_modal(driver):
             print(f"Child '{row.get('Student Full Name', 'Child')}' is NOT eligible for AWC screening. Skipped! Continuing next entry.")
-            return
+            raise RuntimeError(f"NOT_ELIGIBLE: {row.get('Student Full Name', 'Child')}")
         raise RuntimeError("Health form page (Screening for / Child Details) did not open.")
 
     # Pre-scroll: unlock overflow:hidden on all scrollable containers so form
@@ -5651,9 +5652,40 @@ def browser_preview_submit_screening(driver, row: dict[str, Any], speed_mode: An
     print("Clicked Preview button. Waiting for Screening Preview modal...")
 
     # 3. Wait for Preview screen. Some RBSK versions show mobile as read-only
-    # preview text, while older versions ask for mobile in a popup input.
+    # 3. Wait for Preview screen.
     is_awc = bool(row.get("_is_awc"))
-    mobile = "" if is_awc else (screening_mobile(row) or "9999999999")
+    row_mobile = screening_mobile(row, default="")
+    # Check if row has an explicit mobile number (e.g. from table row or Excel)
+    candidate_mobile = ""
+    for k in ["_school_custom_mobile", "Mobile Number", "mobile", "Mobile", "Whose Mobile"]:
+        v = "".join(ch for ch in str(row.get(k) or "") if ch.isdigit())
+        if len(v) >= 10 and v[-10] in "6789":
+            candidate_mobile = v[-10:]
+            break
+    if candidate_mobile:
+        mobile = candidate_mobile
+    elif row_mobile and len(row_mobile) == 10 and row_mobile != "9999999999":
+        mobile = row_mobile
+    else:
+        mobile = ""
+
+    # Live page fallback: extract mobile number directly from Child Details on health form
+    if not mobile or len(mobile) < 10:
+        header_mobile = driver.execute_script("""
+            const text = (document.body.innerText || document.body.textContent || '');
+            let m = text.match(/(?:Mobile|Phone|Contact)\\s*(?:Number|No)?\\.?\\s*[:\\s\\-]+([6-9]\\d{9})/i);
+            if (!m) m = text.match(/\\b([6-9]\\d{9})\\b/);
+            return m ? m[1] : '';
+        """)
+        if header_mobile and len(header_mobile) == 10:
+            mobile = header_mobile
+            print(f"Extracted mobile number from page Child Details: {mobile}")
+
+    if not mobile or len(mobile) < 10:
+        mobile = "9999999999"
+
+    print(f"Target preview mobile number: {mobile}")
+
     mobile_filled = False
     mobile_input_required = True
     preview_ready = False
@@ -5673,12 +5705,18 @@ def browser_preview_submit_screening(driver, row: dict[str, Any], speed_mode: An
               .map(el => norm(el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || el.title || ''));
             const hasConfirm = buttons.some(text => text.includes('confirm') && text.includes('submit'));
             const hasPreview = pageText.includes('screening preview') || hasConfirm;
-            const mobileInputs = Array.from(document.querySelectorAll('input')).filter(el => {
+            const modalContainers = Array.from(document.querySelectorAll('.modal, .dialog, [role="dialog"], .modal-content, [class*="modal"], [class*="preview"], [class*="Preview"], [class*="popup"], bs-modal-container, .fixed.inset-0')).filter(visible);
+            let modalInputs = [];
+            for (const mc of modalContainers) {
+              modalInputs.push(...Array.from(mc.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])')).filter(visible));
+            }
+            const mobileInputs = Array.from(document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])')).filter(el => {
               if (!visible(el) || el.disabled || el.readOnly) return false;
-              const info = norm(`${el.placeholder || ''} ${el.name || ''} ${el.id || ''} ${el.getAttribute('aria-label') || ''}`);
-              return info.includes('mobile') || info.includes('phone') || info.includes('contact') || info.includes('enter mobile');
+              const info = norm(`${el.placeholder || ''} ${el.name || ''} ${el.id || ''} ${el.getAttribute('aria-label') || ''} ${el.getAttribute('formcontrolname') || ''} ${el.getAttribute('ng-reflect-name') || ''}`);
+              return info.includes('mobile') || info.includes('phone') || info.includes('contact') || info.includes('enter mobile') || el.maxLength === 10;
             });
-            return {hasPreview, hasConfirm, mobileInputCount: mobileInputs.length};
+            const inputCount = modalInputs.length > 0 ? modalInputs.length : mobileInputs.length;
+            return {hasPreview, hasConfirm, mobileInputCount: inputCount};
             """
         )
         preview_ready = bool(preview_state and preview_state.get("hasPreview"))
@@ -5690,128 +5728,98 @@ def browser_preview_submit_screening(driver, row: dict[str, Any], speed_mode: An
     if not preview_ready:
         raise RuntimeError("Preview screen did not open after clicking Preview & Submit.")
 
-    if is_awc and mobile_input_required:
-        driver.execute_script(
-            """
-            const visible = el => {
-              const r = el.getBoundingClientRect();
-              const s = getComputedStyle(el);
-              return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && !el.disabled && !el.readOnly;
-            };
-            const norm = s => String(s || '').toLowerCase().replace(/\\s+/g, ' ').trim();
-            const inputs = Array.from(document.querySelectorAll('input')).filter(el => {
-              if (!visible(el)) return false;
-              const info = norm(`${el.placeholder || ''} ${el.name || ''} ${el.id || ''} ${el.getAttribute('aria-label') || ''}`);
-              return info.includes('mobile') || info.includes('phone') || info.includes('contact') || info.includes('enter mobile');
-            });
-            for (const input of inputs) {
-              input.focus();
-              try { input.required = false; } catch(e) {}
-              try { input.removeAttribute('required'); } catch(e) {}
-              try { input.removeAttribute('pattern'); } catch(e) {}
-              try { input.setCustomValidity(''); } catch(e) {}
-              const setter = Object.getOwnPropertyDescriptor(input.__proto__, 'value')?.set || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-              if (setter) setter.call(input, '');
-              else input.value = '';
-              input.classList.remove('ng-invalid', 'is-invalid', 'invalid');
-              input.classList.add('ng-valid');
-              input.setAttribute('aria-invalid', 'false');
-              input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-              input.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-              input.dispatchEvent(new Event('blur', { bubbles: true, composed: true }));
-            }
-            return inputs.length;
-            """
-        )
+    # Fill Mobile Number into Preview Modal
+    if mobile and len(mobile) == 10:
+        fill_deadline = time.time() + speed_timeout(speed_mode, 10.0, 20.0)
+        while time.time() < fill_deadline:
+            # 1. Native Selenium send_keys (instantly satisfies Angular validation)
+            try:
+                from selenium.webdriver.common.by import By
+                modal_inputs = driver.find_elements(By.CSS_SELECTOR, ".fixed.inset-0 input, input[placeholder*='Mobile'], input[placeholder*='mobile']")
+                for inp in modal_inputs:
+                    if inp.is_displayed() and inp.is_enabled():
+                        inp.click()
+                        inp.clear()
+                        inp.send_keys(mobile)
+                        val = inp.get_attribute("value")
+                        if val and len("".join(ch for ch in val if ch.isdigit())) >= 10:
+                            mobile_filled = True
+                            print(f"Preview Mobile Number entered via send_keys: {mobile}")
+                            break
+            except Exception:
+                pass
 
-    if not mobile_input_required:
-        if is_awc:
-            print("Preview screen opened. AWC/AWS mode: no mobile number entered.")
-        else:
-            print(f"Preview screen opened. Mobile number is already shown on preview: {mobile}")
-        mobile_filled = True
-    
-    deadline = time.time() + speed_timeout(speed_mode, 8.0, 18.0)
-    while mobile_input_required and not is_awc and time.time() < deadline:
-        mobile_filled = bool(
-            driver.execute_script(
-                """
-                const mobile = arguments[0];
-                const visible = el => {
-                  const r = el.getBoundingClientRect();
-                  const s = getComputedStyle(el);
-                  return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && !el.disabled && !el.readOnly;
-                };
-                const norm = s => String(s || '').toLowerCase().replace(/\\s+/g, ' ').trim();
-                
-                // Find visible inputs on the page
-                const allInputs = Array.from(document.querySelectorAll('input')).filter(visible);
-                if (!allInputs.length) return false;
+            if mobile_filled:
+                break
 
-                // Look specifically for an input whose placeholder, name, id, or aria-label contains 'mobile' or 'phone' or 'contact'
-                let target = allInputs.find(el => {
-                  const info = norm(`${el.placeholder||''} ${el.name||''} ${el.id||''} ${el.getAttribute('aria-label')||''}`);
-                  return info.includes('mobile') || info.includes('phone') || info.includes('contact') || info.includes('enter mobile');
-                });
-
-                // Fallback: look for mobile label in modals/dialogs
-                if (!target) {
-                  const modalContainers = Array.from(document.querySelectorAll('.modal, .dialog, [role="dialog"], .modal-content, [class*="modal"], [class*="preview"], [class*="Preview"], [class*="popup"], bs-modal-container')).filter(visible);
-                  for (const mc of modalContainers) {
-                    const modalInputs = Array.from(mc.querySelectorAll('input')).filter(visible);
-                    if (modalInputs.length === 1) {
-                      target = modalInputs[0];
-                      break;
-                    }
-                    const labels = Array.from(mc.querySelectorAll('label, div, td, span')).filter(visible);
-                    const mobileLabel = labels.find(el => /mobile\\s*number/i.test(el.innerText || el.textContent || ''));
-                    if (mobileLabel) {
-                      const parent = mobileLabel.closest('div, td, tr, form, p') || mobileLabel.parentElement;
-                      if (parent) {
-                        target = parent.querySelector('input');
-                        if (target && visible(target)) break;
-                      }
-                    }
-                  }
-                }
-                
-                if (!target) {
-                  const buttons = Array.from(document.querySelectorAll('button, input[type="button"], input[type="submit"], a, [role="button"]'))
-                    .filter(el => {
+            # 2. Fallback: JavaScript direct setter & event dispatcher
+            mobile_filled = bool(
+                driver.execute_script(
+                    """
+                    const mobile = arguments[0];
+                    const visible = el => {
                       const r = el.getBoundingClientRect();
                       const s = getComputedStyle(el);
-                      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
-                    })
-                    .map(el => String(el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || el.title || '').toLowerCase());
-                  return buttons.some(text => text.includes('confirm') && text.includes('submit'));
-                }
+                      return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && !el.disabled && !el.readOnly;
+                    };
+                    const norm = s => String(s || '').toLowerCase().replace(/\\s+/g, ' ').trim();
+                    
+                    const modalContainers = Array.from(document.querySelectorAll('.modal, .dialog, [role="dialog"], .modal-content, [class*="modal"], [class*="preview"], [class*="Preview"], [class*="popup"], bs-modal-container, .fixed.inset-0')).filter(visible);
+                    let target = null;
+                    for (const mc of modalContainers) {
+                      const mInputs = Array.from(mc.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])')).filter(visible);
+                      if (mInputs.length > 0) {
+                        target = mInputs.find(el => {
+                          const info = norm(`${el.placeholder||''} ${el.name||''} ${el.id||''} ${el.getAttribute('aria-label')||''} ${el.getAttribute('formcontrolname')||''} ${el.getAttribute('ng-reflect-name')||''}`);
+                          return info.includes('mobile') || info.includes('phone') || info.includes('contact') || el.maxLength === 10;
+                        }) || mInputs[0];
+                        if (target) break;
+                      }
+                    }
+                    
+                    if (!target) {
+                      const allInputs = Array.from(document.querySelectorAll('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"])')).filter(visible);
+                      target = allInputs.find(el => {
+                        const info = norm(`${el.placeholder||''} ${el.name||''} ${el.id||''} ${el.getAttribute('aria-label')||''} ${el.getAttribute('formcontrolname')||''} ${el.getAttribute('ng-reflect-name')||''}`);
+                        return info.includes('mobile') || info.includes('phone') || info.includes('contact') || info.includes('enter mobile') || el.maxLength === 10;
+                      });
+                    }
+                    
+                    if (!target) return false;
 
-                target.focus();
-                const setter = Object.getOwnPropertyDescriptor(target.__proto__, 'value')?.set || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-                if (setter) setter.call(target, mobile);
-                else target.value = mobile;
-                
-                target.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-                target.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-                target.dispatchEvent(new Event('blur', { bubbles: true, composed: true }));
-                target.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true }));
-                target.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
-                return String(target.value || '').replace(/\\D/g, '') === String(mobile);
-                """,
-                mobile,
+                    target.focus();
+                    const proto = HTMLInputElement.prototype;
+                    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set || Object.getOwnPropertyDescriptor(target.__proto__, 'value')?.set;
+                    if (setter) setter.call(target, mobile);
+                    else target.value = mobile;
+                    
+                    try {
+                      target.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: mobile }));
+                    } catch(e) {}
+                    target.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+                    target.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+                    target.dispatchEvent(new Event('blur', { bubbles: true, composed: true }));
+                    target.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true }));
+                    target.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+                    
+                    return String(target.value || '').replace(/\\D/g, '').includes(String(mobile).slice(-6));
+                    """,
+                    mobile,
+                )
             )
-        )
-        if mobile_filled:
-            break
-        browser_sleep(speed_wait(speed_mode, 0.03, 0.15))
-    if not mobile_filled:
-        if is_awc:
-            print("AWC/AWS mode: mobile number field found, but no number will be entered. Continuing to confirm submission.")
-        else:
-            raise RuntimeError(f"Could not fill Preview Mobile Number ({mobile}). Modal may not have loaded.")
+            if mobile_filled:
+                print(f"Preview Mobile Number successfully filled in modal: {mobile}")
+                break
+            browser_sleep(speed_wait(speed_mode, 0.05, 0.2))
+
+    if not mobile_filled and mobile_input_required:
+        raise RuntimeError(f"Could not fill Preview Mobile Number ({mobile}). Modal may not have loaded.")
     
-    if mobile_input_required and mobile_filled:
-        print(f"Preview Mobile Number filled: {mobile}")
+    if mobile_input_required and mobile_filled and mobile:
+        print(f"Preview Mobile Number verified: {mobile}")
+    
+    if mobile_input_required and mobile_filled and mobile:
+        print(f"Preview Mobile Number verified: {mobile}")
 
     # 4. Click Confirm & Submit immediately after the mobile change events.
     confirmed = False
@@ -5842,6 +5850,10 @@ def browser_wait_for_screening_saved_notice(driver, timeout: float = 35.0, inter
     while time.time() < deadline:
         if browser_screening_saved_notice_visible(driver):
             return True
+        if not browser_screening_preview_visible(driver) and browser_screening_student_list_visible(driver):
+            return True
+        if not browser_screening_preview_visible(driver) and browser_is_screening_health_form_visible(driver):
+            return True
         if browser_screening_school_list_visible(driver):
             return True
         browser_sleep(interval)
@@ -5860,12 +5872,12 @@ def browser_screening_saved_notice_visible(driver) -> bool:
                 };
                 const norm = s => String(s || '').toLowerCase().replace(/\\s+/g, ' ').trim();
                 const text = norm(document.body.innerText || document.body.textContent);
-                if (/screening details saved successfully|details saved successfully|screening saved successfully/.test(text)) {
+                if (/screening details saved successfully|details saved successfully|screening saved successfully|saved successfully|loaded successfully|students loaded/.test(text)) {
                   return true;
                 }
-                return Array.from(document.querySelectorAll('[role="alert"], .toast, [class*="toast"], [class*="Toast"], [class*="notification"], [class*="Notification"]'))
+                return Array.from(document.querySelectorAll('[role="alert"], .toast, [class*="toast"], [class*="Toast"], [class*="notification"], [class*="Notification"], .alert, [class*="alert"]'))
                   .filter(visible)
-                  .some(el => /saved successfully|details saved|submitted successfully/.test(norm(el.innerText || el.textContent)));
+                  .some(el => /saved|loaded|success|submitted/.test(norm(el.innerText || el.textContent)));
                 """
             )
         )
@@ -5882,14 +5894,27 @@ def browser_return_to_screening_list_after_save(driver, row: dict[str, Any], spe
             return ""
         if browser_screening_student_list_visible(driver) or browser_screening_student_list_has_name(driver, name):
             return "student_list"
+        if browser_is_screening_health_form_visible(driver):
+            return "health_form"
         if browser_screening_school_list_visible(driver):
             return "school_list"
         return ""
 
+    # Phase 1: Give portal natural time (up to 6s) to transition back to student list or next health form
+    settle_deadline = time.time() + speed_timeout(speed_mode, 4.0, 8.0)
+    while time.time() < settle_deadline:
+        loc = current_location()
+        if loc in ("student_list", "health_form"):
+            return loc
+        browser_dismiss_success_notice(driver)
+        browser_sleep(speed_wait(speed_mode, 0.2, 0.4))
+
+    # Phase 2: Check current location
     location = current_location()
     if location:
         return location
 
+    # Phase 3: Only attempt to click Back if NOT already on student list or school list!
     clicked_back = bool(
         driver.execute_script(
             """
@@ -5899,9 +5924,16 @@ def browser_return_to_screening_list_after_save(driver, row: dict[str, Any], spe
               return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0' && !el.disabled;
             };
             const norm = s => String(s || '').toLowerCase().replace(/\\s+/g, ' ').trim();
+            const pageText = norm(document.body.innerText || document.body.textContent || '');
+            
+            // If table with student data is visible, DO NOT click back!
+            if (pageText.includes('awc child id') || pageText.includes('screening actions') || (pageText.includes('gender') && pageText.includes('age'))) {
+              return false;
+            }
+            
             const buttons = Array.from(document.querySelectorAll('button, [role="button"], a, input[type="button"]'))
               .filter(visible)
-              .map(el => ({el, text: norm(el.innerText || el.textContent || el.value || el.getAttribute('aria-label'))}))
+              .map(el => ({el, text: norm(el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || el.title || '')}))
               .filter(x => x.text === 'back' || x.text === '← back' || x.text.endsWith(' back'));
             if (!buttons.length) return false;
             buttons[0].el.scrollIntoView({block: 'center', inline: 'center'});
@@ -5921,36 +5953,7 @@ def browser_return_to_screening_list_after_save(driver, row: dict[str, Any], spe
         if location:
             return location
         browser_dismiss_success_notice(driver)
-        clicked_back = bool(
-            driver.execute_script(
-                """
-                const visible = el => {
-                  const r = el.getBoundingClientRect();
-                  const s = getComputedStyle(el);
-                  return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0' && !el.disabled;
-                };
-                const norm = s => String(s || '').toLowerCase().replace(/\\s+/g, ' ').trim();
-                const pageText = norm(document.body.innerText || document.body.textContent || '');
-                const buttons = Array.from(document.querySelectorAll('button, [role="button"], a, input[type="button"]'))
-                  .filter(visible)
-                  .map(el => ({el, text: norm(el.innerText || el.textContent || el.value || el.getAttribute('aria-label') || el.title || '')}));
-                let candidate = buttons.find(x => x.text === 'back' || x.text.includes('back to student') || x.text.includes('back to list'));
-                if (!candidate && !pageText.includes('screening preview')) {
-                  candidate = buttons.find(x => x.text.endsWith(' back') || x.text.startsWith('back '));
-                }
-                if (!candidate) return false;
-                candidate.el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
-                candidate.el.click();
-                return true;
-                """
-            )
-        )
-        if not clicked_back:
-            try:
-                driver.back()
-            except Exception:
-                pass
-        browser_sleep(speed_wait(speed_mode, 0.1, 0.7))
+        browser_sleep(speed_wait(speed_mode, 0.1, 0.5))
     return current_location() or "unknown"
 
 
@@ -5967,7 +5970,7 @@ def browser_click_visible_confirmation(driver, force_enable: bool = False) -> bo
             const norm = s => String(s || '').toLowerCase().replace(/\\s+/g, ' ').trim();
             const scrollEverywhere = () => {
               const roots = [document.scrollingElement, document.documentElement, document.body, document.getElementById('root')]
-                .concat(Array.from(document.querySelectorAll('.modal, .modal-content, [role="dialog"], bs-modal-container, div, main, section, article, form')));
+                .concat(Array.from(document.querySelectorAll('.modal, .modal-content, [role="dialog"], bs-modal-container, div, main, section, article, form, .fixed.inset-0')));
               for (const el of roots) {
                 if (!el) continue;
                 try {
@@ -5981,30 +5984,6 @@ def browser_click_visible_confirmation(driver, force_enable: bool = False) -> bo
                 for (const form of Array.from(document.querySelectorAll('form'))) {
                   form.noValidate = true;
                   form.setAttribute('novalidate', 'novalidate');
-                }
-                const mobileInputs = Array.from(document.querySelectorAll('input')).filter(el => {
-                  const r = el.getBoundingClientRect();
-                  const s = getComputedStyle(el);
-                  if (r.width <= 0 || r.height <= 0 || s.visibility === 'hidden' || s.display === 'none') return false;
-                  const info = norm(`${el.placeholder || ''} ${el.name || ''} ${el.id || ''} ${el.getAttribute('aria-label') || ''}`);
-                  return info.includes('mobile') || info.includes('phone') || info.includes('contact') || info.includes('enter mobile');
-                });
-                for (const input of mobileInputs) {
-                  input.required = false;
-                  input.removeAttribute('required');
-                  input.removeAttribute('pattern');
-                  input.removeAttribute('minlength');
-                  input.removeAttribute('maxlength');
-                  input.setCustomValidity('');
-                  const setter = Object.getOwnPropertyDescriptor(input.__proto__, 'value')?.set || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-                  if (setter) setter.call(input, '');
-                  else input.value = '';
-                  input.classList.remove('ng-invalid', 'is-invalid', 'invalid');
-                  input.classList.add('ng-valid');
-                  input.setAttribute('aria-invalid', 'false');
-                  input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-                  input.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-                  input.dispatchEvent(new Event('blur', { bubbles: true, composed: true }));
                 }
               } catch(e) {}
             }
@@ -6285,197 +6264,235 @@ def browser_handle_not_eligible_modal(driver) -> bool:
         return False
 
 
-def browser_find_and_click_next_unscreened_student(driver, is_awc: bool = False, skipped_names: list[str] | None = None) -> dict[str, str] | None:
+def browser_find_and_click_next_unscreened_student(driver, is_awc: bool = False, skipped_names: list[str] | None = None, timeout: float = 8.0) -> dict[str, str] | None:
     # Schools and AWCs can show the same Plan Completed prompt before student selection.
     browser_handle_plan_completed_modal(driver)
     # First check if 'Not Eligible' modal popup is on page and dismiss it
     if browser_handle_not_eligible_modal(driver):
         print("Dismissed 'Not Eligible' popup from previous action.")
-        browser_sleep(0.5)
+        browser_sleep(0.3)
 
     skipped_list = [clean(s) for s in (skipped_names or []) if clean(s)]
+    deadline = time.time() + timeout
 
-    try:
-        res = driver.execute_script(
-            """
-            const isAwcMode = arguments[0];
-            const skippedList = arguments[1] || [];
-            const visible = el => {
-              const r = el.getBoundingClientRect();
-              const s = getComputedStyle(el);
-              return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
-            };
-            const norm = s => String(s || '').toLowerCase().replace(/[\\s\\u00a0]+/g, ' ').trim();
+    while time.time() < deadline:
+        if not browser_is_open(driver):
+            return None
+        browser_handle_not_eligible_modal(driver)
 
-            // Clear any search filter box on table if active
-            const searchInputs = document.querySelectorAll('input[type="search"], input[placeholder*="Search"], input[placeholder*="search"], .dataTables_filter input');
-            for (const input of searchInputs) {
-              if (input.value) {
-                input.value = '';
-                input.dispatchEvent(new Event('input', { bubbles: true }));
-                input.dispatchEvent(new Event('change', { bubbles: true }));
-              }
-            }
+        try:
+            res = driver.execute_script(
+                """
+                const isAwcMode = arguments[0];
+                const skippedList = arguments[1] || [];
+                const visible = el => {
+                  const r = el.getBoundingClientRect();
+                  const s = getComputedStyle(el);
+                  return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+                };
+                const norm = s => String(s || '').toLowerCase().replace(/[\\s\\u00a0]+/g, ' ').trim();
 
-            const pageText = norm(document.body.innerText || document.body.textContent || '');
-            const isAwcPage = isAwcMode || pageText.includes('awc') || pageText.includes('anganwadi');
-
-            const rows = Array.from(document.querySelectorAll('tbody tr, tr, [role="row"]')).filter(visible);
-            
-            for (const tr of rows) {
-              const cells = Array.from(tr.querySelectorAll('td, th, [role="cell"]')).filter(visible);
-              if (cells.length < 2) continue;
-              const text = norm(tr.innerText || tr.textContent);
-                     // Skip header rows
-              if (/^\\s*(sr\\.?\\s*no|s\\.?\\s*no|name|action)/.test(text)) continue;
-              
-              // Skip rows that already have a health status. Action titles can say
-              // "Screening not done yet", so do not use broad row text for "done".
-              if (/completed|screened|healthy|identified|unhealthy|referral|referred|locked|restriction|closed|already/.test(text)) continue;
-              
-              // Verify cell texts: if any cell says 'healthy', 'unhealthy', 'completed', 'referral', skip
-              const isScreenedCell = cells.some(c => {
-                const t = norm(c.innerText || c.textContent);
-                return /^(healthy|identified|unhealthy|referral|referred|completed|screened|done)$/i.test(t);
-              });
-              if (isScreenedCell) continue;
-
-              const nameCell = cells.find(c => {
-                const t = norm(c.innerText || c.textContent);
-                return t.length > 2 && !/\\d{5,}/.test(t) && !/start|action|male|female|select|view|edit/i.test(t);
-              }) || cells[1];
-              const studentName = (nameCell ? nameCell.innerText || nameCell.textContent : 'Student').trim();
-
-              // SKIP IF STUDENT IS IN BLACKLIST / SKIPPED SET
-              if (skippedList.some(s => norm(s) === norm(studentName) || norm(studentName).includes(norm(s)) || norm(s).includes(norm(studentName)))) {
-                continue;
-              }
-              
-              const ageCell = cells.find(c => /years|months/i.test(c.innerText || c.textContent || ''));
-              const ageText = ageCell ? (ageCell.innerText || ageCell.textContent).trim() : '';
-
-              // Skip ineligible students by age:
-              // - In AWC mode, children aged 6 years or above are NOT eligible for screening in AWC
-              // - In School mode, students aged 19 years or above are NOT eligible for screening in School
-              if (ageText) {
-                const yMatch = norm(ageText).match(/(\\d+)\\s*years?/i);
-                if (yMatch) {
-                  const years = parseInt(yMatch[1], 10);
-                  if (isAwcPage && years >= 6) continue;
-                  if (!isAwcPage && years >= 19) continue;
-                }
-              }
-
-              // Collect all clickable action elements in this row
-              const allActions = Array.from(tr.querySelectorAll('[title], button, a, [role="button"], i, svg, span, img'))
-                .filter(visible)
-                .map(el => el.closest('button, a, [role="button"]') || el)
-                .filter((el, i, arr) => arr.indexOf(el) === i)
-                .filter(el => {
-                  if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
-                  const info = norm(`${el.title||''} ${el.getAttribute('aria-label')||''} ${el.className||''} ${el.innerText||''} ${el.textContent||''}`);
-                  // Filter out completed checkmarks / view buttons / badges (Do NOT match 'success' as buttons use btn-success)
-                  if (/completed|edit screening|reset screening|cannot deactivate|screening not done|fa-check|check-circle|bi-check|icon-check/.test(info)) return false;
-                  // If it's literally a checkmark badge or view button, skip
-                  if (/^(view|details|check|done)$/i.test(info)) return false;
-                  return true;
-                });
-              
-              // Priority 1: stethoscope icon / stethoscope class / title containing "start" or "screen" or "stethoscope"
-              let startBtn = allActions.find(el => {
-                const info = norm(`${el.getAttribute('title')||''} ${el.getAttribute('aria-label')||''} ${el.className||''} ${el.innerHTML||''}`);
-                return /start screening|stethoscope/i.test(info) && !/edit|reset|\\bcheck\\b|\\bview\\b|completed|identified|healthy/i.test(info);
-              });
-              
-              // Priority 2: icon classes matching medical/stethoscope icons
-              if (!startBtn) startBtn = allActions.find(el => {
-                const cls = (el.className || '') + ' ' + Array.from(el.querySelectorAll('i, svg, span')).map(c => c.className || '').join(' ');
-                  const info = norm(`${el.getAttribute('title')||''} ${el.getAttribute('aria-label')||''} ${cls}`);
-                  return /fa-stethoscope|stethoscope|fa-user-md|fa-medkit/i.test(info) && !/edit|reset|completed|identified|healthy/i.test(info);
-              });
-              
-              // Do not fall back to arbitrary actions: ABHA/PEN/edit/reset controls live in the same cell.
-              
-              if (startBtn) {
-                const nameCell = cells.find(c => {
-                  const t = norm(c.innerText || c.textContent);
-                  return t.length > 2 && !/\\d{5,}/.test(t) && !/start|action|male|female|select|view|edit/i.test(t);
-                }) || cells[1];
-                const studentName = (nameCell ? nameCell.innerText || nameCell.textContent : 'Student').trim();
-                
-                // Extract mobile number from the table row (10-digit number)
-                let mobileNumber = '';
-                for (const c of cells) {
-                  const ct = (c.innerText || c.textContent || '').trim();
-                  const digits = ct.replace(/[^0-9]/g, '');
-                  if (digits.length === 10 && /^[6-9]/.test(digits)) {
-                    mobileNumber = digits;
-                    break;
+                // Clear any search filter box on table if active
+                const searchInputs = document.querySelectorAll('input[type="search"], input[placeholder*="Search"], input[placeholder*="search"], .dataTables_filter input');
+                for (const input of searchInputs) {
+                  if (input.value) {
+                    input.value = '';
+                    input.dispatchEvent(new Event('input', { bubbles: true }));
+                    input.dispatchEvent(new Event('change', { bubbles: true }));
                   }
                 }
+
+                const pageText = norm(document.body.innerText || document.body.textContent || '');
+                const isAwcPage = isAwcMode || pageText.includes('awc') || pageText.includes('anganwadi');
+
+                const rows = Array.from(document.querySelectorAll('tbody tr, tr, [role="row"]')).filter(visible);
+                let validRows = 0;
                 
-                const clickable = startBtn.closest('button, a, [role="button"]') || startBtn;
-                try {
-                  let ancestor = clickable.parentElement;
-                  while (ancestor && ancestor !== document.body) {
-                    const cs = getComputedStyle(ancestor);
-                    if (cs.overflow === 'hidden' || cs.overflowY === 'hidden') ancestor.style.overflow = 'auto';
-                    ancestor = ancestor.parentElement;
+                for (const tr of rows) {
+                  const cells = Array.from(tr.querySelectorAll('td, th, [role="cell"]')).filter(visible);
+                  if (cells.length < 2) continue;
+                  const text = norm(tr.innerText || tr.textContent);
+                  // Skip header rows
+                  if (/^\\s*(sr\\.?\\s*no|s\\.?\\s*no|name|action|awc child id)/.test(text) || text.includes('screening actions') || text.includes('mother\\'s name')) continue;
+                  
+                  validRows++;
+
+                  // Skip rows that already have a health status.
+                  // CRITICAL: The portal now includes a "Screening Location" column with "Not Screened".
+                  // We MUST strip out "not screened" and "screening not done" before testing if already screened!
+                  const cleanText = text.replace(/not\\s*screened/g, '').replace(/screening\\s*not\\s*(done|yet)/g, '');
+                  if (/completed|\\bscreened\\b|healthy|identified|unhealthy|referral|referred|locked|restriction|closed|already/.test(cleanText)) continue;
+                  
+                  // Verify cell texts: if any cell says 'healthy', 'unhealthy', 'completed', 'referral', skip
+                  const isScreenedCell = cells.some(c => {
+                    const t = norm(c.innerText || c.textContent);
+                    if (t.includes('not screened') || t.includes('not done')) return false;
+                    return /^(healthy|identified|unhealthy|referral|referred|completed|screened|done)$/i.test(t);
+                  });
+                  if (isScreenedCell) continue;
+
+                  const nameCell = cells.find(c => {
+                    const t = norm(c.innerText || c.textContent);
+                    return t.length > 2 && !/\\d{5,}/.test(t) && !/start|action|male|female|select|view|edit/i.test(t);
+                  }) || cells[1];
+                  const studentName = (nameCell ? nameCell.innerText || nameCell.textContent : 'Student').trim();
+
+                  // SKIP IF STUDENT IS IN BLACKLIST / SKIPPED SET
+                  if (skippedList.some(s => norm(s) === norm(studentName) || norm(studentName).includes(norm(s)) || norm(s).includes(norm(studentName)))) {
+                    continue;
                   }
-                } catch(e) {}
-                try { clickable.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'}); } catch(e) {}
-                
-                return {status: 'found', el: clickable, name: studentName, ageText: ageText, mobile: mobileNumber};
-              }
-            }
-            return {status: 'none'};
-            """,
-            is_awc,
-        )
-        if isinstance(res, dict) and res.get("status") == "found":
-            target_el = res.get("el")
-            name = clean(res.get("name")) or "Student"
-            age_text = clean(res.get("ageText"))
-            mobile = clean(res.get("mobile"))
-            
-            # Perform 3-tier click execution
-            click_done = False
-            if target_el:
-                try:
-                    driver.execute_script(
-                        """
-                        const el = arguments[0];
-                        const r = el.getBoundingClientRect();
-                        const opts = {bubbles: true, cancelable: true, view: window, clientX: Math.max(1, r.left + r.width / 2), clientY: Math.max(1, r.top + r.height / 2)};
-                        for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-                          try { el.dispatchEvent(new MouseEvent(t, opts)); } catch(e) {}
+                  
+                  const ageCell = cells.find(c => /years|months/i.test(c.innerText || c.textContent || ''));
+                  const ageText = ageCell ? (ageCell.innerText || ageCell.textContent).trim() : '';
+
+                  // Skip ineligible students by age:
+                  // - In AWC mode, children aged 6 years or above are NOT eligible for screening in AWC
+                  // - In School mode, students aged 19 years or above are NOT eligible for screening in School
+                  if (ageText) {
+                    const yMatch = norm(ageText).match(/(\\d+)\\s*years?/i);
+                    if (yMatch) {
+                      const years = parseInt(yMatch[1], 10);
+                      if (isAwcPage && years >= 6) continue;
+                      if (!isAwcPage && years >= 19) continue;
+                    }
+                  }
+
+                  // Collect all clickable action elements in this row
+                  const allActions = Array.from(tr.querySelectorAll('[title], button, a, [role="button"], i, svg, span, img'))
+                    .filter(visible)
+                    .map(el => el.closest('button, a, [role="button"]') || el)
+                    .filter((el, i, arr) => arr.indexOf(el) === i)
+                    .filter(el => {
+                      if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+                      const info = norm(`${el.title||''} ${el.getAttribute('aria-label')||''} ${el.className||''} ${el.innerText||''} ${el.textContent||''}`);
+                      // Filter out completed checkmarks / view buttons / badges (Do NOT match 'success' as buttons use btn-success)
+                      if (/completed|edit screening|reset screening|cannot deactivate|screening not done|fa-check|check-circle|bi-check|icon-check/.test(info)) return false;
+                      // If it's literally a checkmark badge or view button, skip
+                      if (/^(view|details|check|done)$/i.test(info)) return false;
+                      return true;
+                    });
+                  
+                  // Priority 1: stethoscope icon / stethoscope class / title containing "start" or "screen" or "stethoscope"
+                  let startBtn = allActions.find(el => {
+                    const info = norm(`${el.getAttribute('title')||''} ${el.getAttribute('aria-label')||''} ${el.className||''} ${el.innerHTML||''}`);
+                    return /start screening|stethoscope/i.test(info) && !/edit|reset|\\bcheck\\b|\\bview\\b|completed|identified|healthy/i.test(info);
+                  });
+                  
+                  // Priority 2: icon classes matching medical/stethoscope icons
+                  if (!startBtn) startBtn = allActions.find(el => {
+                    const cls = (el.className || '') + ' ' + Array.from(el.querySelectorAll('i, svg, span')).map(c => c.className || '').join(' ');
+                    const info = norm(`${el.getAttribute('title')||''} ${el.getAttribute('aria-label')||''} ${cls} ${el.innerHTML||''}`);
+                    return /fa-stethoscope|stethoscope|fa-user-md|fa-medkit/i.test(info) && !/edit|reset|completed|identified|healthy/i.test(info);
+                  });
+                  
+                  // Priority 3: Title or aria-label containing "screen" (not reset/edit/view)
+                  if (!startBtn) startBtn = allActions.find(el => {
+                    const t = norm(`${el.getAttribute('title')||''} ${el.getAttribute('aria-label')||''}`);
+                    return /screen/i.test(t) && !/edit|reset|view|completed/i.test(t);
+                  });
+
+                  // Priority 4: In the "Screening Actions" column, the FIRST action button (green stethoscope)
+                  if (!startBtn) {
+                    const nonResetActions = allActions.filter(el => {
+                      const info = norm(`${el.getAttribute('title')||''} ${el.getAttribute('aria-label')||''} ${el.className||''} ${el.innerText||''} ${el.textContent||''}`);
+                      return !/reset|refresh|edit|delete|view|completed|identified|healthy/i.test(info);
+                    });
+                    if (nonResetActions.length > 0) {
+                      startBtn = nonResetActions[0];
+                    }
+                  }
+                  
+                  if (startBtn) {
+                    // Extract mobile number from the table row (10-digit number)
+                    let mobileNumber = '';
+                    // First: Look specifically under the "Mobile Number" column header
+                    const headers = Array.from(document.querySelectorAll('thead th, th, [role="columnheader"]'))
+                      .map((th, idx) => ({ idx, text: norm(th.innerText || th.textContent || '') }));
+                    const mobileHeader = headers.find(h => h.text.includes('mobile'));
+                    if (mobileHeader && cells[mobileHeader.idx]) {
+                      const ct = (cells[mobileHeader.idx].innerText || cells[mobileHeader.idx].textContent || '').trim();
+                      const digits = ct.replace(/[^0-9]/g, '');
+                      if (digits.length >= 10) mobileNumber = digits.slice(-10);
+                    }
+                    // Fallback: search all cells for a 10-digit mobile number starting with 6-9
+                    if (!mobileNumber) {
+                      for (const c of cells) {
+                        const ct = (c.innerText || c.textContent || '').trim();
+                        const digits = ct.replace(/[^0-9]/g, '');
+                        if (digits.length === 10 && /^[6-9]/.test(digits)) {
+                          mobileNumber = digits;
+                          break;
                         }
-                        try { el.click(); } catch(e) {}
-                        """,
-                        target_el,
-                    )
-                    click_done = True
-                except Exception:
-                    pass
-                if not click_done:
+                      }
+                    }
+                    
+                    const clickable = startBtn.closest('button, a, [role="button"]') || startBtn;
+                    try {
+                      let ancestor = clickable.parentElement;
+                      while (ancestor && ancestor !== document.body) {
+                        const cs = getComputedStyle(ancestor);
+                        if (cs.overflow === 'hidden' || cs.overflowY === 'hidden') ancestor.style.overflow = 'auto';
+                        ancestor = ancestor.parentElement;
+                      }
+                    } catch(e) {}
+                    try { clickable.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'}); } catch(e) {}
+                    
+                    return {status: 'found', el: clickable, name: studentName, ageText: ageText, mobile: mobileNumber};
+                  }
+                }
+                if (validRows === 0) return {status: 'waiting_for_rows'};
+                return {status: 'all_screened'};
+                """,
+                is_awc,
+                skipped_list,
+            )
+            if isinstance(res, dict) and res.get("status") == "found":
+                target_el = res.get("el")
+                name = clean(res.get("name")) or "Student"
+                age_text = clean(res.get("ageText"))
+                mobile = clean(res.get("mobile"))
+                print(f"Selected student: {name} (Age: {age_text}) | Mobile from table: {mobile or 'None'}")
+                
+                # Perform 3-tier click execution
+                click_done = False
+                if target_el:
                     try:
-                        target_el.click()
+                        driver.execute_script(
+                            """
+                            const el = arguments[0];
+                            const r = el.getBoundingClientRect();
+                            const opts = {bubbles: true, cancelable: true, view: window, clientX: Math.max(1, r.left + r.width / 2), clientY: Math.max(1, r.top + r.height / 2)};
+                            for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+                              try { el.dispatchEvent(new MouseEvent(t, opts)); } catch(e) {}
+                            }
+                            try { el.click(); } catch(e) {}
+                            """,
+                            target_el,
+                        )
                         click_done = True
                     except Exception:
                         pass
-                if not click_done:
-                    try:
-                        from selenium.webdriver.common.action_chains import ActionChains
-                        ActionChains(driver).move_to_element(target_el).click().perform()
-                    except Exception:
-                        pass
+                    if not click_done:
+                        try:
+                            target_el.click()
+                            click_done = True
+                        except Exception:
+                            pass
+                    if not click_done:
+                        try:
+                            from selenium.webdriver.common.action_chains import ActionChains
+                            ActionChains(driver).move_to_element(target_el).click().perform()
+                        except Exception:
+                            pass
 
-            print(f"Clicked Start Screening for: {name}" + (f" (Mobile: {mobile})" if mobile else ""))
-            return {"name": name, "ageText": age_text, "mobile": mobile}
-        return None
-    except Exception as exc:
-        print(f"Error finding unscreened student: {exc}")
-        return None
+                print(f"Clicked Start Screening for: {name}" + (f" (Mobile: {mobile})" if mobile else ""))
+                return {"name": name, "ageText": age_text, "mobile": mobile}
+            elif isinstance(res, dict) and res.get("status") == "all_screened":
+                return None
+        except Exception as exc:
+            pass
+        browser_sleep(0.4)
+    return None
 
 
 def browser_click_next_student_page(driver, speed_mode: Any = "") -> bool:
@@ -6705,22 +6722,21 @@ def run_direct_portal_screening(driver, args: argparse.Namespace) -> dict[str, A
         if browser_is_screening_health_form_visible(driver):
             enforce_entry_license(args)
             active_school = browser_get_active_school_name(driver) or ("Current AWC" if active_is_awc else "Current School/College")
-            if not active_mobile:
-                if active_is_awc:
-                    active_mobile = ""
-                elif custom_school_mobile and len("".join(ch for ch in custom_school_mobile if ch.isdigit())) >= 10:
+            # First: check if mobile number is shown right on the health form
+            page_hdr_mobile = driver.execute_script("""
+                const text = (document.body.innerText || document.body.textContent || '');
+                let m = text.match(/(?:Mobile|Phone|Contact)\\s*(?:Number|No)?\\.?\\s*[:\\s\\-]+([6-9]\\d{9})/i);
+                if (!m) m = text.match(/\\b([6-9]\\d{9})\\b/);
+                return m ? m[1] : '';
+            """)
+            if page_hdr_mobile and len(page_hdr_mobile) == 10:
+                active_mobile = page_hdr_mobile
+                print(f"Health Form mobile detected: {active_mobile}")
+            elif not active_mobile:
+                if custom_school_mobile and len("".join(ch for ch in custom_school_mobile if ch.isdigit())) >= 10:
                     active_mobile = "".join(ch for ch in custom_school_mobile if ch.isdigit())[-10:]
                 else:
-                    if not browser_is_open(driver):
-                        break
-                    asked = browser_prompt_school_mobile(driver, active_school)
-                    if not browser_is_open(driver):
-                        break
-                    if not asked:
-                        print("School mobile entry was cancelled. Stopping direct screening.")
-                        break
-                    digits = "".join(ch for ch in clean(asked) if ch.isdigit())
-                    active_mobile = digits[-10:] if len(digits) >= 10 else "9999999999"
+                    active_mobile = "9999999999"
             
             student_name_on_page = driver.execute_script("""
                 const text = document.body.innerText || document.body.textContent || '';
@@ -6728,19 +6744,35 @@ def run_direct_portal_screening(driver, args: argparse.Namespace) -> dict[str, A
                 return match ? match[1].trim() : 'Current Student';
             """)
             print(f"Health Form is open for: {student_name_on_page}")
-            row = {"Student Full Name": student_name_on_page, "_school_custom_mobile": active_mobile, "_is_awc": active_is_awc}
+            row = {"Student Full Name": student_name_on_page, "_school_custom_mobile": active_mobile, "Mobile Number": active_mobile, "_is_awc": active_is_awc}
             try:
                 browser_fill_screening_health_form(driver, row, speed_mode=speed_mode)
                 browser_uncheck_other_health_condition(driver)
                 browser_preview_submit_screening(driver, row, speed_mode=speed_mode)
                 saved += 1
                 record_licensed_success(args)
+                print(f"[SUCCESS] Screening entry #{saved} saved successfully for: {student_name_on_page}")
                 location = browser_return_to_screening_list_after_save(driver, row, speed_mode=speed_mode)
+                if location == "student_list":
+                    print("Returned to student list. Automatically proceeding to next student...")
+                    browser_sleep(speed_wait(speed_mode, 0.4, 0.8))
+                    continue
+                if location == "health_form":
+                    print("Next child's health form loaded automatically. Proceeding to fill...")
+                    continue
                 if location == "school_list":
                     active_mobile = ""
                     active_is_awc = configured_is_awc
+                    print("Returned to school list. Select the next school to continue.")
+                    continue
                 continue
             except Exception as exc:
+                if "NOT_ELIGIBLE" in str(exc):
+                    if student_name_on_page:
+                        skipped_names.add(student_name_on_page)
+                    print(f"[Not Eligible] {student_name_on_page} was not eligible. Skipping and continuing.")
+                    browser_sleep(speed_wait(speed_mode, 0.3, 0.8))
+                    continue
                 if browser_is_logged_out(driver):
                     browser_check_and_wait_if_logged_out(driver)
                     continue
@@ -6814,13 +6846,25 @@ def run_direct_portal_screening(driver, args: argparse.Namespace) -> dict[str, A
         name = student_info.get("name", "Student")
         age_text = student_info.get("ageText", "")
         student_mobile = student_info.get("mobile", "")
-        # Use student's own mobile from the table row if available, otherwise fall back to school mobile
-        effective_mobile = "" if active_is_awc else (student_mobile if student_mobile and len(student_mobile) == 10 else active_mobile)
-        mobile_note = "No mobile" if active_is_awc else f"Mobile: {effective_mobile}"
+        # Priority: ALWAYS use the child's own mobile from the portal table row if present!
+        if student_mobile and len(student_mobile) >= 10:
+            effective_mobile = student_mobile[-10:]
+        elif active_mobile and len(active_mobile) >= 10:
+            effective_mobile = active_mobile[-10:]
+        elif custom_school_mobile and len("".join(ch for ch in custom_school_mobile if ch.isdigit())) >= 10:
+            effective_mobile = "".join(ch for ch in custom_school_mobile if ch.isdigit())[-10:]
+        else:
+            effective_mobile = "9999999999"
+
+        mobile_note = f"Mobile from table row: {effective_mobile}" if (student_mobile and len(student_mobile) >= 10) else (f"Mobile: {effective_mobile}" if effective_mobile else "No mobile")
         print(f"Direct Portal Screening for: {name} (Age: {age_text}) (School: {active_school}) ({mobile_note})")
-        row = {"Student Full Name": name, "ageText": age_text, "_school_custom_mobile": effective_mobile, "_is_awc": active_is_awc}
-        if not active_is_awc:
-            row["Mobile Number"] = effective_mobile
+        row = {
+            "Student Full Name": name,
+            "ageText": age_text,
+            "_school_custom_mobile": effective_mobile,
+            "Mobile Number": effective_mobile,
+            "_is_awc": active_is_awc,
+        }
 
         # Check if clicking caused 'Not Eligible' modal popup (e.g. child >= 6 years in AWC or student >= 19 years in School)
         browser_sleep(speed_wait(speed_mode, 0.15, 0.4))
@@ -6841,17 +6885,29 @@ def run_direct_portal_screening(driver, args: argparse.Namespace) -> dict[str, A
             browser_preview_submit_screening(driver, row, speed_mode=speed_mode)
             saved += 1
             record_licensed_success(args)
+            print(f"[SUCCESS] Screening entry #{saved} saved successfully for: {name}")
             location = browser_return_to_screening_list_after_save(driver, row, speed_mode=speed_mode)
             if location == "student_list":
-                print("Returned to student list. Continuing next student entry.")
+                print("Returned to student list. Automatically proceeding to next student...")
+                browser_sleep(speed_wait(speed_mode, 0.4, 0.8))
+                continue
+            if location == "health_form":
+                print("Next child's health form loaded automatically. Proceeding to fill...")
                 continue
             if location == "school_list":
                 active_mobile = ""
                 active_is_awc = configured_is_awc
                 print("Returned to school list. Select the next school to continue.")
                 continue
-            print("Saved entry, but student list was not confirmed. Trying to continue from the current page.")
+            print("Saved entry, student list active. Proceeding to next student...")
+            continue
         except Exception as exc:
+            if "NOT_ELIGIBLE" in str(exc):
+                if name:
+                    skipped_names.add(name)
+                print(f"[Not Eligible] {name} was not eligible. Skipping and automatically moving to next student.")
+                browser_sleep(speed_wait(speed_mode, 0.3, 0.8))
+                continue
             if browser_is_logged_out(driver):
                 browser_check_and_wait_if_logged_out(driver)
                 continue

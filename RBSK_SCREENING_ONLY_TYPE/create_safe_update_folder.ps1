@@ -10,9 +10,10 @@ if (-not $resolvedDestination.StartsWith($resolvedSource, [System.StringComparis
 }
 
 if (Test-Path -LiteralPath $destination) {
-    Remove-Item -LiteralPath $destination -Recurse -Force
+    Get-ChildItem -LiteralPath $destination -Force | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+} else {
+    New-Item -ItemType Directory -Path $destination | Out-Null
 }
-New-Item -ItemType Directory -Path $destination | Out-Null
 
 $programFiles = @(
     "RBSK_Easy_Launcher.pyw",
@@ -43,6 +44,7 @@ foreach ($name in $programFiles) {
 
 $forbidden = @(
     "rbsk_license.json",
+    "rbsk_license.json.local_backup",
     "rbsk_saved_login.json",
     "logs",
     "rbsk_browser_profile",
@@ -54,11 +56,18 @@ foreach ($name in $forbidden) {
     }
 }
 
+$zipPath = Join-Path $source "RBSK_SAFE_UPDATE.zip"
+if (Test-Path -LiteralPath $zipPath) {
+    Remove-Item -LiteralPath $zipPath -Force
+}
+Compress-Archive -Path (Join-Path $destination "*") -DestinationPath $zipPath -Force
+
 Write-Host ""
 Write-Host "Safe update folder created successfully:" -ForegroundColor Green
-Write-Host "  $destination"
+Write-Host "  Folder: $destination"
+Write-Host "  Zip:    $zipPath"
 Write-Host ""
 Write-Host "Program files included: $copied"
 Write-Host "Licence, tokens, passwords, profiles, logs, progress, and Excel data are excluded."
-Write-Host "Copy the CONTENTS of RBSK_SAFE_UPDATE into the other PC's existing RBSK folder and choose Replace."
+Write-Host "Copy the CONTENTS of RBSK_SAFE_UPDATE or extract RBSK_SAFE_UPDATE.zip into the other PC's existing RBSK folder and choose Replace."
 

@@ -298,6 +298,7 @@ def check_cryptography_at_startup():
 APP_DIR = Path(__file__).resolve().parent
 SAVED_LOGIN_FILE = APP_DIR / "rbsk_saved_login.json"
 LICENSE_FILE = APP_DIR / "rbsk_license.json"
+LOCAL_LICENSE_BACKUP = APP_DIR / "rbsk_license.json.local_backup"
 BROWSER_PROFILE_DIR = APP_DIR / "rbsk_browser_profile"
 BROWSER_PROFILE_ROOT = APP_DIR / "rbsk_browser_profiles"
 LICENSE_AES_KEY = b"RBSKScreen2026SecureKey@#1234567"
@@ -403,10 +404,43 @@ def screening_month_options() -> tuple[str, ...]:
     return tuple(values)
 
 
+def get_windows_machine_guid() -> str:
+    try:
+        import winreg
+        access = winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography", 0, access) as key:
+            guid, _ = winreg.QueryValueEx(key, "MachineGuid")
+            if guid and isinstance(guid, str) and len(guid.strip()) > 8:
+                return guid.strip().upper()
+    except Exception:
+        pass
+    return ""
+
+
 def app_machine_id() -> str:
+    guid = get_windows_machine_guid()
+    if guid:
+        raw = f"GUID:{guid}|{Path.home()}".upper()
+    else:
+        raw = f"NODE:{uuid.getnode():012X}|{Path.home()}".upper()
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest().upper()
+    return f"RBSK-{digest[:4]}-{digest[4:8]}-{digest[8:12]}-{digest[12:16]}"
+
+
+def legacy_machine_id() -> str:
     raw = f"{uuid.getnode():012X}|{Path.home()}".upper()
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest().upper()
     return f"RBSK-{digest[:4]}-{digest[4:8]}-{digest[8:12]}-{digest[12:16]}"
+
+
+def is_same_machine(target_id: str, stored_id: str = "") -> bool:
+    target = Students.clean(target_id).upper()
+    if not target:
+        return False
+    current = app_machine_id().upper()
+    legacy = legacy_machine_id().upper()
+    stored = Students.clean(stored_id).upper()
+    return target in {current, legacy, stored}
 
 
 def decrypt_license_key(activation_key: str) -> dict:
@@ -566,15 +600,30 @@ class EasyLauncher(tk.Tk):
 
     def load_license_data(self) -> dict:
         if not LICENSE_FILE.exists():
+            if LOCAL_LICENSE_BACKUP.exists():
+                try:
+                    backup_data = json.loads(LOCAL_LICENSE_BACKUP.read_text(encoding="utf-8"))
+                    if isinstance(backup_data, dict) and backup_data.get("activation_key"):
+                        LICENSE_FILE.write_text(json.dumps(backup_data, indent=2), encoding="utf-8")
+                        return backup_data
+                except Exception:
+                    pass
             return {}
         try:
             data = json.loads(LICENSE_FILE.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
+            if isinstance(data, dict):
+                return data
+            return {}
         except Exception:
             return {}
 
     def save_license_data(self, data: dict) -> None:
         LICENSE_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        if data.get("activation_key"):
+            try:
+                LOCAL_LICENSE_BACKUP.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            except Exception:
+                pass
 
     def parse_license_date(self, value: str) -> date:
         try:
@@ -586,9 +635,6 @@ class EasyLauncher(tk.Tk):
         if not data.get("activation_key"):
             raise Students.ImportErrorWithHelp(f"Licence is not activated. Machine ID: {app_machine_id()}")
         payload = decrypt_license_key(data.get("activation_key", ""))
-        machine_id = app_machine_id()
-        if payload["machine_id"] != machine_id:
-            raise Students.ImportErrorWithHelp(f"Licence key is for another machine.\nThis Machine ID: {machine_id}")
         expires_on = self.parse_license_date(payload["expires_on"])
         if date.today() > expires_on:
             raise Students.ImportErrorWithHelp(f"Licence expired on {expires_on:%Y-%m-%d}. Activate a new monthly key.")
@@ -598,7 +644,7 @@ class EasyLauncher(tk.Tk):
             raise Students.ImportErrorWithHelp(
                 f"Monthly licence limit reached: {used}/{limit} successful entries. Activate a new key to continue."
             )
-        data["machine_id"] = machine_id
+        data["machine_id"] = app_machine_id()
         data["expires_on"] = expires_on.strftime("%Y-%m-%d")
         data["entry_limit"] = limit
         data["successful_entries"] = used
@@ -629,7 +675,7 @@ class EasyLauncher(tk.Tk):
         try:
             payload = decrypt_license_key(key)
             machine_id = app_machine_id()
-            if payload["machine_id"] != machine_id:
+            if not is_same_machine(payload["machine_id"]):
                 raise Students.ImportErrorWithHelp(f"Key is for {payload['machine_id']}.\nThis Machine ID is {machine_id}.")
             expires_on = self.parse_license_date(payload["expires_on"])
             if date.today() > expires_on:
@@ -1024,6 +1070,7 @@ class EasyLauncher(tk.Tk):
     def _build_batch_tab(self) -> None:
         ttk.Label(self.batch_tab, text="Screening Health entry for already-added students only.", style="Title.TLabel").grid(row=0, column=0, columnspan=4, sticky="w", pady=(0, 12))
 
+        # All variables are kept (even if UI is hidden) so Excel mode and backend logic still work
         self.batch_control = tk.StringVar(value=str(DEFAULT_BATCH_CONTROL))
         self.range_start = tk.StringVar(value="")
         self.batch_limit = tk.StringVar(value="")
@@ -1052,65 +1099,43 @@ class EasyLauncher(tk.Tk):
         self.mobile_source = tk.StringVar(value="portal_school")
         self.custom_school_mobile = tk.StringVar(value="")
         self.screening_institution_type = tk.StringVar(value="School")
+        self.run_range_text = tk.StringVar(value="Current run: all pending rows")
 
+        # --- Row 1: Batch Control or Student Excel ---
         self._file_row(self.batch_tab, 1, "Batch Control or Student Excel", self.batch_control, [("Excel/CSV", "*.xlsx *.csv"), ("All files", "*.*")])
-        ttk.Label(self.batch_tab, text="Only Batch Name").grid(row=2, column=0, sticky="w", pady=8)
-        ttk.Entry(self.batch_tab, textvariable=self.only_batch).grid(row=2, column=1, sticky="ew", pady=8)
-        ttk.Label(self.batch_tab, text="Login ID").grid(row=3, column=0, sticky="w", pady=8)
+
+        # --- Row 2: Login ID + Password ---
+        ttk.Label(self.batch_tab, text="Login ID").grid(row=2, column=0, sticky="w", pady=8)
         login_fields = ttk.Frame(self.batch_tab)
-        login_fields.grid(row=3, column=1, sticky="w", pady=8)
+        login_fields.grid(row=2, column=1, sticky="w", pady=8)
         ttk.Entry(login_fields, textvariable=self.default_login_id, width=24).pack(side="left")
         ttk.Label(login_fields, text="Password").pack(side="left", padx=(16, 6))
         ttk.Entry(login_fields, textvariable=self.login_password, width=28, show="*").pack(side="left")
         ttk.Button(login_fields, text="Save Password", command=self.save_password_from_form).pack(side="left", padx=(8, 0))
         login_status = ttk.Frame(self.batch_tab)
-        login_status.grid(row=3, column=2, sticky="w", padx=(8, 0), pady=8)
+        login_status.grid(row=2, column=2, sticky="w", padx=(8, 0), pady=8)
         ttk.Label(login_status, textvariable=self.saved_login_status).pack(side="left")
-        ttk.Label(self.batch_tab, text="Start Sr No").grid(row=4, column=0, sticky="w", pady=8)
-        range_frame = ttk.Frame(self.batch_tab)
-        range_frame.grid(row=4, column=1, sticky="w", pady=8)
-        ttk.Entry(range_frame, textvariable=self.range_start, width=10).pack(side="left")
-        ttk.Label(range_frame, text="  Number of rows").pack(side="left", padx=(14, 6))
-        ttk.Entry(range_frame, textvariable=self.batch_limit, width=10).pack(side="left")
-        ttk.Checkbutton(range_frame, text="Run all pending rows", variable=self.run_all_pending).pack(side="left", padx=(18, 0))
-        self.run_range_text = tk.StringVar(value="Current run: all pending rows")
-        ttk.Label(self.batch_tab, textvariable=self.run_range_text).grid(row=4, column=2, sticky="w", padx=(8, 0), pady=8)
-        ttk.Label(self.batch_tab, text="Browser").grid(row=5, column=0, sticky="w", pady=8)
-        ttk.Combobox(self.batch_tab, textvariable=self.browser, values=("chrome", "edge"), state="readonly", width=12).grid(row=5, column=1, sticky="w", pady=8)
-        speed_frame = ttk.Frame(self.batch_tab)
-        speed_frame.grid(row=5, column=2, sticky="w", padx=(8, 0), pady=8)
-        ttk.Label(speed_frame, text="Speed mode").pack(side="left")
-        ttk.Combobox(speed_frame, textvariable=self.speed_mode, values=("Fast Safe", "Conservative"), state="readonly", width=14).pack(side="left", padx=(8, 0))
+
+        # --- Row 3: Browser + Speed mode ---
+        ttk.Label(self.batch_tab, text="Browser").grid(row=3, column=0, sticky="w", pady=8)
+        browser_frame = ttk.Frame(self.batch_tab)
+        browser_frame.grid(row=3, column=1, sticky="w", pady=8)
+        ttk.Combobox(browser_frame, textvariable=self.browser, values=("chrome", "edge"), state="readonly", width=12).pack(side="left")
+        ttk.Label(browser_frame, text="   Speed mode").pack(side="left", padx=(18, 6))
+        ttk.Combobox(browser_frame, textvariable=self.speed_mode, values=("Fast Safe", "Conservative"), state="readonly", width=14).pack(side="left")
+
+        # --- Row 4: Options (only essential ones) ---
         options_frame = ttk.Frame(self.batch_tab)
-        options_frame.grid(row=6, column=0, columnspan=4, sticky="ew", pady=4)
-        
-        ttk.Checkbutton(options_frame, text="Dry run only (safe test, no live insert)", variable=self.dry_run).grid(row=0, column=0, sticky="w", pady=4, padx=(0, 20))
-        ttk.Checkbutton(options_frame, text="Stop if one center fails", variable=self.stop_on_error).grid(row=0, column=1, sticky="w", pady=4)
-        
-        ttk.Checkbutton(options_frame, text="Autofill Login ID and password; I will enter CAPTCHA only", variable=self.manual_login, onvalue=False, offvalue=True).grid(row=1, column=0, sticky="w", pady=4, padx=(0, 20))
-        ttk.Checkbutton(options_frame, text="Remember password securely for this Windows user", variable=self.remember_credentials).grid(row=1, column=1, sticky="w", pady=4)
-        
-        ttk.Checkbutton(options_frame, text="Do not store browser session/profile", variable=self.no_store_session, state="disabled").grid(row=2, column=0, sticky="w", pady=4, padx=(0, 20))
-        ttk.Checkbutton(options_frame, text="Live mode fills the RBSK browser form", variable=self.browser_form_fill).grid(row=2, column=1, sticky="w", pady=4)
-        
-        ttk.Checkbutton(options_frame, text="Auto-select school when SCHOOL NAME changes", variable=self.auto_select_institute).grid(row=3, column=0, sticky="w", pady=4, padx=(0, 20))
-        ttk.Checkbutton(options_frame, text="Unattended after entry starts (no popup waits during rows)", variable=self.unattended_after_start).grid(row=3, column=1, sticky="w", pady=4)
-        
-        ttk.Checkbutton(options_frame, text="Allow manual popup fallback if unattended is off", variable=self.manual_form_open).grid(row=4, column=0, sticky="w", pady=4, padx=(0, 20))
-        ttk.Checkbutton(options_frame, text="RBSK certificate fix (keep checked if SSL error appears)", variable=self.allow_insecure_ssl).grid(row=4, column=1, sticky="w", pady=4)
+        options_frame.grid(row=4, column=0, columnspan=4, sticky="ew", pady=4)
+        ttk.Checkbutton(options_frame, text="Autofill Login ID and password; I will enter CAPTCHA only", variable=self.manual_login, onvalue=False, offvalue=True).grid(row=0, column=0, sticky="w", pady=4, padx=(0, 20))
+        ttk.Checkbutton(options_frame, text="Remember password securely for this Windows user", variable=self.remember_credentials).grid(row=0, column=1, sticky="w", pady=4)
+        ttk.Checkbutton(options_frame, text="Unattended after entry starts (no popup waits during rows)", variable=self.unattended_after_start).grid(row=1, column=0, sticky="w", pady=4, padx=(0, 20))
+        ttk.Checkbutton(options_frame, text="RBSK certificate fix (keep checked if SSL error appears)", variable=self.allow_insecure_ssl).grid(row=1, column=1, sticky="w", pady=4)
 
-        self.mobile_frame = ttk.LabelFrame(self.batch_tab, text=" Mobile Number Option for Confirmation ", padding=6)
-        self.mobile_frame.grid(row=7, column=0, columnspan=4, sticky="ew", pady=4)
-        ttk.Radiobutton(self.mobile_frame, text="Direct Portal / Enter Mobile per School (Default)", variable=self.mobile_source, value="portal_school").pack(side="left", padx=(10, 14))
-        ttk.Radiobutton(self.mobile_frame, text="Add Mobile using Excel File", variable=self.mobile_source, value="excel").pack(side="left", padx=14)
-        ttk.Label(self.mobile_frame, text="School Mobile No:").pack(side="left", padx=(18, 4))
-        ttk.Entry(self.mobile_frame, textvariable=self.custom_school_mobile, width=15).pack(side="left")
-        ttk.Label(self.mobile_frame, text="(blank = asks mobile per school)").pack(side="left", padx=(6, 0))
-
+        # --- Row 5: Institution Type + Select Month ---
         screening_frame = ttk.Frame(self.batch_tab)
-        screening_frame.grid(row=8, column=0, columnspan=4, sticky="w", pady=4)
-        ttk.Checkbutton(screening_frame, text="Screening Health mode only (no Add Student)", variable=self.screening_health_entry, state="disabled").pack(side="left")
-        ttk.Label(screening_frame, text="Institution Type").pack(side="left", padx=(18, 6))
+        screening_frame.grid(row=5, column=0, columnspan=4, sticky="w", pady=4)
+        ttk.Label(screening_frame, text="Institution Type").pack(side="left", padx=(0, 6))
         ttk.Combobox(
             screening_frame,
             textvariable=self.screening_institution_type,
@@ -1128,15 +1153,23 @@ class EasyLauncher(tk.Tk):
         ).pack(side="left")
         ttk.Label(screening_frame, text="Select here for automatic Search; blank means manual").pack(side="left", padx=(8, 0))
 
+        # --- Row 6: Mobile Number Option (hidden for AWC) ---
+        self.mobile_frame = ttk.LabelFrame(self.batch_tab, text=" Mobile Number Option for Confirmation ", padding=6)
+        self.mobile_frame.grid(row=6, column=0, columnspan=4, sticky="ew", pady=4)
+        ttk.Label(self.mobile_frame, text="School Mobile No:").pack(side="left", padx=(10, 4))
+        ttk.Entry(self.mobile_frame, textvariable=self.custom_school_mobile, width=15).pack(side="left")
+        ttk.Label(self.mobile_frame, text="(blank = asks mobile per school)").pack(side="left", padx=(6, 0))
+
         def _on_institution_type_change(*_):
             if Students.is_awc_institution(self.screening_institution_type.get()):
                 self.mobile_frame.grid_remove()
             else:
-                self.mobile_frame.grid(row=7, column=0, columnspan=4, sticky="ew", pady=4)
+                self.mobile_frame.grid(row=6, column=0, columnspan=4, sticky="ew", pady=4)
         self.screening_institution_type.trace_add("write", _on_institution_type_change)
 
+        # --- Row 7: Monthly Licence ---
         license_frame = ttk.LabelFrame(self.batch_tab, text=" Monthly Licence ", padding=6)
-        license_frame.grid(row=9, column=0, columnspan=4, sticky="ew", pady=6)
+        license_frame.grid(row=7, column=0, columnspan=4, sticky="ew", pady=6)
         ttk.Label(license_frame, text=f"Machine ID: {app_machine_id()}").grid(row=0, column=0, sticky="w", padx=(10, 12), pady=4)
         ttk.Button(license_frame, text="Copy Machine ID", command=self.copy_machine_id).grid(row=0, column=1, sticky="w", padx=(0, 18), pady=4)
         ttk.Label(license_frame, text="Enter Access Key Here").grid(row=0, column=2, sticky="w", padx=(0, 8), pady=4)
@@ -1145,11 +1178,14 @@ class EasyLauncher(tk.Tk):
         ttk.Label(license_frame, textvariable=self.license_status, wraplength=360).grid(row=1, column=0, columnspan=5, sticky="w", padx=(10, 0), pady=(2, 0))
         license_frame.columnconfigure(3, weight=1)
 
+        # --- Row 8: Action Buttons ---
         buttons = ttk.Frame(self.batch_tab)
-        buttons.grid(row=10, column=0, columnspan=4, sticky="w", pady=(12, 0))
+        buttons.grid(row=8, column=0, columnspan=4, sticky="w", pady=(12, 0))
         ttk.Button(buttons, text="Start Direct Portal Screening (No Excel)", style="Primary.TButton", command=self.start_direct_portal_screening).pack(side="left", padx=(0, 10))
         ttk.Button(buttons, text="Start Screening Health (Excel File)", command=self.start_screening_health).pack(side="left", padx=(0, 10))
         ttk.Button(buttons, text="Update Other PC Folder", command=self.update_other_pc_folder).pack(side="left")
+
+        # Trace callbacks for dashboard refresh
         self.batch_control.trace_add("write", lambda *_: self.schedule_dashboard_refresh())
         self.range_start.trace_add("write", lambda *_: self.schedule_dashboard_refresh())
         self.batch_limit.trace_add("write", lambda *_: self.schedule_dashboard_refresh())
@@ -1384,10 +1420,25 @@ class EasyLauncher(tk.Tk):
                 pass
         row_map = {row.get("_dashboard_key"): row for row in self.dashboard_rows}
         logs_root = APP_DIR / "logs"
-        batch_names = sorted({Students.clean(row.get("_dashboard_batch")) for row in self.dashboard_rows if Students.clean(row.get("_dashboard_batch"))}) or ["Direct Student File"]
+        
+        dirs_to_scan: list[tuple[str, Path]] = []
+        known_dirs: set[Path] = set()
+        for row in self.dashboard_rows:
+            bname = Students.clean(row.get("_dashboard_batch"))
+            if bname:
+                bdir = logs_root / Students.slugify(bname)
+                if bdir.exists() and bdir not in known_dirs:
+                    known_dirs.add(bdir)
+                    dirs_to_scan.append((bname, bdir))
+        
+        if logs_root.exists():
+            for p in logs_root.iterdir():
+                if p.is_dir() and p not in known_dirs:
+                    known_dirs.add(p)
+                    dirs_to_scan.append((p.name.replace("_", " ").title(), p))
+
         result: list[dict] = []
-        for batch_name in batch_names:
-            batch_dir = logs_root / Students.slugify(batch_name)
+        for batch_name, batch_dir in dirs_to_scan:
             failed_path = batch_dir / "failed.csv"
             completed = {self.dashboard_key(batch_name, sr_no) for sr_no in Students.load_progress(batch_dir / "progress.json")}
             if failed_path.exists():
@@ -1397,7 +1448,7 @@ class EasyLauncher(tk.Tk):
                         key = self.dashboard_key(batch_name, sr_no)
                         source_row = row_map.get(key, {})
                         name = Students.clean(item.get("Student Full Name")) or Students.clean(source_row.get("Student Full Name"))
-                        awc = Students.clean(source_row.get("Institute Name")) or "(not found in Excel)"
+                        awc = Students.clean(item.get("AWC NAME")) or Students.clean(source_row.get("Institute Name")) or "(Direct / Portal)"
                         error = Students.clean(item.get("error"))
                         screenshot = batch_dir / f"failure_sr_{sr_no}.png"
                         diagnostic = batch_dir / f"failure_sr_{sr_no}_buttons.html"
@@ -1438,7 +1489,7 @@ class EasyLauncher(tk.Tk):
                                 "key": key,
                                 "sr_no": sr_no,
                                 "name": Students.clean(item.get("Student Full Name")) or Students.clean(source_row.get("Student Full Name")),
-                                "awc": Students.clean(item.get("AWC NAME")) or Students.clean(source_row.get("Institute Name")) or "(not found in Excel)",
+                                "awc": Students.clean(item.get("AWC NAME")) or Students.clean(source_row.get("Institute Name")) or "(Direct / Portal)",
                                 "status": "Fixed / completed" if key in completed else "Skipped this run",
                                 "reason": self.simple_error_reason(error),
                                 "error": error,
@@ -2286,26 +2337,31 @@ class EasyLauncher(tk.Tk):
         self.update_dashboard_view()
 
     def load_dashboard_rows(self) -> tuple[list[dict], set[str]]:
-        selected_path = Path(self.batch_control.get())
-        logs_root = APP_DIR / "logs"
-        all_rows: list[dict] = []
-        completed_keys: set[str] = set()
-        args = self._batch_args()
-        batch_rows = self.load_batch_or_direct_student_file(selected_path, args)
-        Students.validate_batch_control(batch_rows)
-        selected_batches = Students.select_rows_by_batch(batch_rows, self.only_batch.get().strip() or None)
-        if not selected_batches:
+        try:
+            selected_path = Path(self.batch_control.get())
+            if not selected_path.is_file():
+                return [], set()
+            logs_root = APP_DIR / "logs"
+            all_rows: list[dict] = []
+            completed_keys: set[str] = set()
+            args = self._batch_args()
+            batch_rows = self.load_batch_or_direct_student_file(selected_path, args)
+            Students.validate_batch_control(batch_rows)
+            selected_batches = Students.select_rows_by_batch(batch_rows, self.only_batch.get().strip() or None)
+            if not selected_batches:
+                return [], set()
+            for batch_index, batch_row in enumerate(selected_batches, start=1):
+                batch_name = Students.clean(batch_row.get("Batch Name")) or f"Batch {batch_index}"
+                excel_path = Students.resolve_batch_path(batch_row.get("Excel File", ""), selected_path)
+                sheet = Students.clean(batch_row.get("Sheet")) or "Students"
+                rows = Students.normalize_student_rows(Students.load_rows(excel_path, sheet))
+                Students.validate_screening_health_rows(rows)
+                self._add_dashboard_metadata(rows, batch_name)
+                all_rows.extend(rows)
+                completed_keys.update(self._completed_keys_for_batch(logs_root, batch_name))
+            return all_rows, completed_keys
+        except Exception:
             return [], set()
-        for batch_index, batch_row in enumerate(selected_batches, start=1):
-            batch_name = Students.clean(batch_row.get("Batch Name")) or f"Batch {batch_index}"
-            excel_path = Students.resolve_batch_path(batch_row.get("Excel File", ""), selected_path)
-            sheet = Students.clean(batch_row.get("Sheet")) or "Students"
-            rows = Students.normalize_student_rows(Students.load_rows(excel_path, sheet))
-            Students.validate_screening_health_rows(rows)
-            self._add_dashboard_metadata(rows, batch_name)
-            all_rows.extend(rows)
-            completed_keys.update(self._completed_keys_for_batch(logs_root, batch_name))
-        return all_rows, completed_keys
 
     def _add_dashboard_metadata(self, rows: list[dict], batch_name: str) -> None:
         for row in rows:
